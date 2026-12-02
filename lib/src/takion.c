@@ -1768,6 +1768,22 @@ static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uin
 	entry->buf_size = buf_size;
 	entry->packet = packet;
 
+	if(queue->seq_num_lt(
+	    packet.packet_index, queue->begin))
+	{
+	    CHIAKI_LOGD(takion->log,
+	        "BUILD_B_LATE_VIDEO: "
+	        "packet=%u frame=%u unit=%u "
+	        "expected=%llu behind=%u",
+	        (unsigned int)packet.packet_index,
+	        (unsigned int)packet.frame_index,
+	        (unsigned int)packet.unit_index,
+	        (unsigned long long)queue->begin,
+	        (unsigned int)(uint16_t)(
+	            (uint16_t)queue->begin -
+	            packet.packet_index));
+	}
+	
 	chiaki_reorder_queue_push(queue, packet.packet_index, entry);
 	takion_av_queue_flush_with_timeout(takion, queue, head_wait, head_wait_seq_num);
 }
