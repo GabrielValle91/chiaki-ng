@@ -33,10 +33,6 @@ jobs:
         run: |
           echo "VCPKG_INSTALLED_DIR=${{ github.workspace }}\build\vcpkg_installed" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      # - name: Setup Vulkan
-      #   run: |
-      #     $ProgressPreference = 'SilentlyContinue'
-      #     $ver = (Invoke-WebRequest -Uri "https://vulkan.lunarg.com/sdk/latest.json" | ConvertFrom-Json).windows
       - name: Setup Vulkan
         run: |
           $ProgressPreference = 'SilentlyContinue'
