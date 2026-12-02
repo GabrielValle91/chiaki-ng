@@ -33,10 +33,23 @@ jobs:
         run: |
           echo "VCPKG_INSTALLED_DIR=${{ github.workspace }}\build\vcpkg_installed" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      # - name: Setup Vulkan
+      #   run: |
+      #     $ProgressPreference = 'SilentlyContinue'
+      #     $ver = (Invoke-WebRequest -Uri "https://vulkan.lunarg.com/sdk/latest.json" | ConvertFrom-Json).windows
       - name: Setup Vulkan
         run: |
           $ProgressPreference = 'SilentlyContinue'
-          $ver = (Invoke-WebRequest -Uri "https://vulkan.lunarg.com/sdk/latest.json" | ConvertFrom-Json).windows
+          $ErrorActionPreference = 'Stop'
+          $PSDefaultParameterValues['Invoke-WebRequest:UseBasicParsing'] = $true
+      
+          $ver = (Invoke-RestMethod -Uri "https://vulkan.lunarg.com/sdk/latest.json" -UseBasicParsing -ErrorAction Stop).windows
+      
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+              throw "Failed to retrieve Vulkan SDK version."
+          }
+          
+          Write-Host "Vulkan SDK version: $ver"
           echo Version $ver
           Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/$ver/windows/vulkansdk-windows-X64-$ver.exe" -OutFile VulkanSDK.exe
           echo Downloaded
