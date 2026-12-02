@@ -3,6 +3,7 @@
 #include <chiaki/congestioncontrol.h>
 #include <stdint.h>
 #include <math.h>
+#include <chiaki/time.h>
 #define CONGESTION_CONTROL_INTERVAL_MS 200
 
 // static void *congestion_control_thread_func(void *user)
@@ -57,8 +58,19 @@ static void *congestion_control_thread_func(void *user)
 
     if(err != CHIAKI_ERR_SUCCESS)
         return NULL;
-
-    while(true)
+	
+	uint64_t last_report_us =
+	    chiaki_time_now_monotonic_us();
+	
+	uint64_t report_count = 0;
+	uint64_t send_failures = 0;
+	
+	uint64_t window_received = 0;
+	uint64_t window_lost = 0;
+	
+	uint64_t max_interval_us = 0;
+    
+	while(true)
     {
         err = chiaki_bool_pred_cond_timedwait(
             &control->stop_cond,
@@ -66,6 +78,25 @@ static void *congestion_control_thread_func(void *user)
 
         if(err != CHIAKI_ERR_TIMEOUT)
             break;
+
+		uint64_t now_us =
+		    chiaki_time_now_monotonic_us();
+
+		uint64_t interval_us =
+		    now_us - last_report_us;
+		
+		last_report_us = now_us;
+		
+		if(interval_us > max_interval_us)
+		    max_interval_us = interval_us;
+		
+		if(interval_us > 250000)
+		{
+		    CHIAKI_LOGW(control->takion->log,
+		        "BUILD_B_FEEDBACK_DELAY: "
+		        "interval_us=%llu",
+		        (unsigned long long)interval_us);
+		}
 
         uint64_t raw_received = 0;
         uint64_t raw_lost = 0;
@@ -76,6 +107,9 @@ static void *congestion_control_thread_func(void *user)
             &raw_received,
             &raw_lost);
 
+		window_received += raw_received;
+		window_lost += raw_lost;
+		
         /*
          * Convert before addition to avoid overflowing
          * a uint64_t total if either counter is invalid.
@@ -203,9 +237,52 @@ static void *congestion_control_thread_func(void *user)
             (unsigned int)packet.received,
             (unsigned int)packet.lost);
 
-        chiaki_takion_send_congestion(
-            control->takion,
-            &packet);
+        // chiaki_takion_send_congestion(
+        //     control->takion,
+        //     &packet);
+		ChiakiErrorCode send_err =
+		    chiaki_takion_send_congestion(
+		        control->takion, &packet);
+		
+		if(send_err != CHIAKI_ERR_SUCCESS)
+		{
+		    send_failures++;
+		
+		    CHIAKI_LOGW(control->takion->log,
+		        "BUILD_B_FEEDBACK_SEND_FAILED: "
+		        "error=%s failures=%llu",
+		        chiaki_error_string(send_err),
+		        (unsigned long long)send_failures);
+		}
+		
+		report_count++;
+
+		if(report_count % 25 == 0)
+		{
+		    double total =
+		        (double)window_received +
+		        (double)window_lost;
+		
+		    double loss_pct = total > 0.0
+		        ? 100.0 * (double)window_lost / total
+		        : 0.0;
+		
+		    CHIAKI_LOGI(control->takion->log,
+		        "BUILD_B_FEEDBACK_SUMMARY: "
+		        "reports=%llu received=%llu lost=%llu "
+		        "loss_pct=%.4f max_interval_ms=%.3f "
+		        "send_failures=%llu",
+		        (unsigned long long)report_count,
+		        (unsigned long long)window_received,
+		        (unsigned long long)window_lost,
+		        loss_pct,
+		        max_interval_us / 1000.0,
+		        (unsigned long long)send_failures);
+		
+		    window_received = 0;
+		    window_lost = 0;
+		    max_interval_us = 0;
+		}
     }
 
     chiaki_bool_pred_cond_unlock(&control->stop_cond);
