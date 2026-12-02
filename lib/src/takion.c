@@ -43,8 +43,15 @@
 #define TAKION_INBOUND_STREAMS 0x64
 
 #define TAKION_REORDER_QUEUE_SIZE_EXP 4 // => 16 entries
-#define TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP 6 // => 64 entries
-#define TAKION_AV_REORDER_TIMEOUT_US 16000 // ~1 frame at 60fps
+// #define TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP 6 // => 64 entries
+// #define TAKION_AV_REORDER_TIMEOUT_US 16000 // ~1 frame at 60fps
+#ifndef TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP
+	#define TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP 8
+#endif
+
+#ifndef TAKION_AV_REORDER_TIMEOUT_US
+	#define TAKION_AV_REORDER_TIMEOUT_US 24000
+#endif
 
 #define TAKION_POSTPONE_PACKETS_SIZE 32
 
@@ -1049,6 +1056,16 @@ static void takion_av_queue_flush_with_timeout(ChiakiTakion *takion, ChiakiReord
 		if(skipped >= queue->count)
 			break;
 
+		CHIAKI_LOGD(takion->log,
+		    "BUILD_B_REORDER: wait_us=%llu "
+		    "timeout_us=%u queued_span=%llu "
+		    "missing=%llu head=%llu",
+		    (unsigned long long)(now - *head_wait_start_us),
+		    (unsigned int)TAKION_AV_REORDER_TIMEOUT_US,
+		    (unsigned long long)queue->count,
+		    (unsigned long long)skipped,
+		    (unsigned long long)queue->begin);
+		
 		CHIAKI_LOGD(takion->log, "Takion AV reorder timeout: skipping %llu missing packet(s) before %#llx",
 			(unsigned long long)skipped,
 			(unsigned long long)queue->seq_num_add(queue->begin, skipped));
