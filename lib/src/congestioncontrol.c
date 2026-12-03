@@ -7,6 +7,20 @@
 #include <chiaki/time.h>
 #define CONGESTION_CONTROL_INTERVAL_MS 200
 
+/* Experimental cadence only; default preserves B3 wire behavior. */
+static unsigned int b4_feedback_interval(ChiakiLog *log)
+{
+    const char *env = getenv("CHIAKI_B4_INTERVAL_MS");
+    if(!env || !*env)
+        return CONGESTION_CONTROL_INTERVAL_MS;
+    char *end = NULL;
+    long value = strtol(env, &end, 10);
+    if(end != env && *end == '\0' && (value == 50 || value == 100 || value == 200))
+        return (unsigned int)value;
+    CHIAKI_LOGW(log, "BUILD_B4: invalid interval; using 200 ms");
+    return CONGESTION_CONTROL_INTERVAL_MS;
+}
+
 
 static void *congestion_control_thread_func(void *user)
 {
@@ -45,7 +59,16 @@ static void *congestion_control_thread_func(void *user)
 		else
 			CHIAKI_LOGW(control->takion->log, "BUILD_B3: invalid recovered weight; using 25");
 	}
-	CHIAKI_LOGI(control->takion->log, "BUILD_B3_CONFIG: recovered_weight=%u parity_weight=100 interval_ms=200", recovered_weight);
+	unsigned int interval_ms = b4_feedback_interval(control->takion->log);
+	unsigned int summary_reports = 5000 / interval_ms;
+	uint64_t window_send_us = 0;
+	uint64_t window_max_send_us = 0;
+	uint64_t window_min_interval_us = UINT64_MAX;
+	uint64_t window_interval_sum_us = 0;
+	uint64_t window_empty = 0;
+	uint64_t window_wire_received = 0;
+	CHIAKI_LOGI(control->takion->log, "BUILD_B3_CONFIG: recovered_weight=%u parity_weight=100 interval_ms=%u", recovered_weight, interval_ms);
+	CHIAKI_LOGI(control->takion->log, "BUILD_B4_CONFIG: interval_ms=%u summary_reports=%u loss_policy=B3", interval_ms, summary_reports);
 	
 	uint64_t max_interval_us = 0;
     
@@ -53,7 +76,7 @@ static void *congestion_control_thread_func(void *user)
     {
         err = chiaki_bool_pred_cond_timedwait(
             &control->stop_cond,
-            CONGESTION_CONTROL_INTERVAL_MS);
+            interval_ms);
 
         if(err != CHIAKI_ERR_TIMEOUT)
             break;
@@ -69,7 +92,10 @@ static void *congestion_control_thread_func(void *user)
 		if(interval_us > max_interval_us)
 		    max_interval_us = interval_us;
 		
-		if(interval_us > 250000)
+		if(interval_us < window_min_interval_us)
+		    window_min_interval_us = interval_us;
+		window_interval_sum_us += interval_us;
+		if(interval_us > (uint64_t)interval_ms * 1000 + 50000)
 		{
 		    CHIAKI_LOGW(control->takion->log,
 		        "BUILD_B_FEEDBACK_DELAY: "
@@ -171,6 +197,9 @@ static void *congestion_control_thread_func(void *user)
         packet.lost = (uint16_t)report_lost;
 
         window_wire_lost += report_lost;
+        window_wire_received += report_received;
+        if(report_total == 0)
+            window_empty++;
 
         double transmitted_loss =
             report_total > 0
@@ -230,9 +259,14 @@ static void *congestion_control_thread_func(void *user)
         // chiaki_takion_send_congestion(
         //     control->takion,
         //     &packet);
+		uint64_t send_start_us = chiaki_time_now_monotonic_us();
 		ChiakiErrorCode send_err =
 		    chiaki_takion_send_congestion(
 		        control->takion, &packet);
+		uint64_t send_elapsed_us = chiaki_time_now_monotonic_us() - send_start_us;
+		window_send_us += send_elapsed_us;
+		if(send_elapsed_us > window_max_send_us)
+		    window_max_send_us = send_elapsed_us;
 		
 		if(send_err != CHIAKI_ERR_SUCCESS)
 		{
@@ -247,7 +281,7 @@ static void *congestion_control_thread_func(void *user)
 		
 		report_count++;
 
-		if(report_count % 25 == 0)
+		if(report_count % summary_reports == 0)
 		{
 		    double total =
 		        (double)window_received +
@@ -274,7 +308,20 @@ static void *congestion_control_thread_func(void *user)
 		        (unsigned long long)report_count, (unsigned long long)window_lost,
 		        (unsigned long long)window_source_lost, (unsigned long long)window_parity_lost,
 		        (unsigned long long)window_recovered, window_effective_lost, (unsigned long long)window_wire_lost);
-		    window_recovered = 0;
+		    CHIAKI_LOGI(control->takion->log,
+                "BUILD_B4_FEEDBACK_TIMING: reports=%llu monotonic_us=%llu interval_ms=%u min_ms=%.3f mean_ms=%.3f max_ms=%.3f send_mean_us=%.2f send_max_us=%llu empty=%llu wire_received=%llu wire_lost=%llu effective_minus_wire=%.2f",
+                (unsigned long long)report_count, (unsigned long long)chiaki_time_now_monotonic_us(), interval_ms,
+                window_min_interval_us / 1000.0, window_interval_sum_us / (1000.0 * summary_reports), max_interval_us / 1000.0,
+                (double)window_send_us / summary_reports, (unsigned long long)window_max_send_us,
+                (unsigned long long)window_empty, (unsigned long long)window_wire_received,
+                (unsigned long long)window_wire_lost, window_effective_lost - (double)window_wire_lost);
+            window_send_us = 0;
+            window_max_send_us = 0;
+            window_min_interval_us = UINT64_MAX;
+            window_interval_sum_us = 0;
+            window_empty = 0;
+            window_wire_received = 0;
+            window_recovered = 0;
 		    window_source_lost = 0;
 		    window_parity_lost = 0;
 		    window_effective_lost = 0.0;
