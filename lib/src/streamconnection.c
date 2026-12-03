@@ -8,6 +8,7 @@
 #include <chiaki/base64.h>
 #include <chiaki/audio.h>
 #include <chiaki/video.h>
+#include <chiaki/time.h>
 
 #include <string.h>
 #include <inttypes.h>
@@ -66,6 +67,10 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_init(ChiakiStreamConnecti
 	stream_connection->session = session;
 	stream_connection->log = session->log;
 	stream_connection->packet_loss_max = packet_loss_max;
+	stream_connection->measured_bitrate = 0.0;
+	stream_connection->quality_last_us = 0;
+	stream_connection->quality_last_target = 0;
+	stream_connection->quality_target_valid = false;
 
 	stream_connection->ecdh_secret = NULL;
 	stream_connection->gkcrypt_remote = NULL;
@@ -147,6 +152,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
 	ChiakiSession *session = stream_connection->session;
 	ChiakiErrorCode err;
 
+	stream_connection->quality_last_us = 0;
+	stream_connection->quality_last_target = 0;
+	stream_connection->quality_target_valid = false;
 	ChiakiTakionConnectInfo takion_info;
 	takion_info.log = stream_connection->log;
 	takion_info.disable_audio_video = stream_connection->session->connect_info.disable_audio_video;
@@ -703,7 +711,29 @@ static void stream_connection_takion_data_idle(ChiakiStreamConnection *stream_co
 			 q.disable_upstream_audio, q.rtt, q.loss);
 		stream_connection->measured_bitrate = chiaki_stream_stats_bitrate(&stream_connection->video_receiver->frame_processor.stream_stats, stream_connection->session->connect_info.video_profile.max_fps) / 1000000.0;
 		CHIAKI_LOGV(stream_connection->log, "StreamConnection measured bitrate: %.4f MBit/s", stream_connection->measured_bitrate);
-		chiaki_stream_stats_reset(&stream_connection->video_receiver->frame_processor.stream_stats);
+		uint64_t now_us = chiaki_time_now_monotonic_us();
+		ChiakiStreamStats *stats = &stream_connection->video_receiver->frame_processor.stream_stats;
+		if(stream_connection->quality_last_us && now_us > stream_connection->quality_last_us)
+		{
+			double elapsed_us = (double)(now_us - stream_connection->quality_last_us);
+			CHIAKI_LOGI(stream_connection->log,
+				"BUILD_B_VIDEO_RATE: target_mbps=%.3f estimated_mbps=%.3f actual_mbps=%.3f assembled_fps=%.2f interval_ms=%.3f frames=%llu bytes=%llu",
+				q.target_bitrate / 1000000.0, stream_connection->measured_bitrate,
+				8.0 * (double)stats->bytes / elapsed_us, 1000000.0 * (double)stats->frames / elapsed_us,
+				elapsed_us / 1000.0, (unsigned long long)stats->frames, (unsigned long long)stats->bytes);
+		}
+		stream_connection->quality_last_us = now_us;
+		if(!stream_connection->quality_target_valid || stream_connection->quality_last_target != (uint32_t)q.target_bitrate)
+		{
+			double previous = stream_connection->quality_last_target / 1000000.0;
+			double current = q.target_bitrate / 1000000.0;
+			CHIAKI_LOGI(stream_connection->log,
+				"BUILD_B_TARGET_CHANGE: previous_mbps=%.3f current_mbps=%.3f delta_mbps=%+.3f upstream_loss=%.4f remote_rtt=%.4f remote_loss=%lld",
+				previous, current, current - previous, q.upstream_loss, q.rtt, (long long)q.loss);
+			stream_connection->quality_last_target = (uint32_t)q.target_bitrate;
+			stream_connection->quality_target_valid = true;
+		}
+		chiaki_stream_stats_reset(stats);
 		break;
 	}
 	case tkproto_TakionMessage_PayloadType_CORRUPTFRAME:

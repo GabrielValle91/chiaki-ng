@@ -39,6 +39,8 @@ CHIAKI_EXPORT uint64_t chiaki_stream_stats_bitrate(ChiakiStreamStats *stats, uin
 struct chiaki_frame_unit_t
 {
 	size_t data_size;
+	bool received;
+	bool recovered;
 };
 
 CHIAKI_EXPORT void chiaki_frame_processor_init(ChiakiFrameProcessor *frame_processor, ChiakiLog *log)
@@ -55,6 +57,9 @@ CHIAKI_EXPORT void chiaki_frame_processor_init(ChiakiFrameProcessor *frame_proce
 	frame_processor->unit_slots = NULL;
 	frame_processor->unit_slots_size = 0;
 	frame_processor->flushed = true;
+	frame_processor->frame_valid = false;
+	frame_processor->stats_reported = false;
+	frame_processor->units_source_recovered = 0;
 	chiaki_stream_stats_reset(&frame_processor->stream_stats);
 }
 
@@ -66,17 +71,18 @@ CHIAKI_EXPORT void chiaki_frame_processor_fini(ChiakiFrameProcessor *frame_proce
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_alloc_frame(ChiakiFrameProcessor *frame_processor, ChiakiTakionAVPacket *packet)
 {
-	if(packet->units_in_frame_total < packet->units_in_frame_fec)
+	frame_processor->frame_valid = false;
+	frame_processor->stats_reported = false;
+	frame_processor->units_source_recovered = 0;
+	frame_processor->flushed = true;
+	if(packet->units_in_frame_total <= packet->units_in_frame_fec)
 	{
 		CHIAKI_LOGE(frame_processor->log, "Packet has units_in_frame_total < units_in_frame_fec");
 		return CHIAKI_ERR_INVALID_DATA;
 	}
 
-	frame_processor->flushed = false;
 	frame_processor->units_source_expected = packet->units_in_frame_total - packet->units_in_frame_fec;
 	frame_processor->units_fec_expected = packet->units_in_frame_fec;
-	if(frame_processor->units_fec_expected < 1)
-		frame_processor->units_fec_expected = 1;
 
 	frame_processor->buf_size_per_unit = packet->data_size;
 	if(packet->is_video && packet->unit_index < frame_processor->units_source_expected)
@@ -128,7 +134,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_alloc_frame(ChiakiFrameProc
 	}
 	memset(frame_processor->unit_slots, 0, frame_processor->unit_slots_size * sizeof(ChiakiFrameUnit));
 
-	if(frame_processor->unit_slots_size > SIZE_MAX / frame_processor->buf_stride_per_unit)
+	if(frame_processor->unit_slots_size > (SIZE_MAX - CHIAKI_VIDEO_BUFFER_PADDING_SIZE) / frame_processor->buf_stride_per_unit)
 		return CHIAKI_ERR_OVERFLOW;
 	size_t frame_buf_size_required = frame_processor->unit_slots_size * frame_processor->buf_stride_per_unit;
 	if(frame_processor->frame_buf_size < frame_buf_size_required)
@@ -143,12 +149,18 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_alloc_frame(ChiakiFrameProc
 		frame_processor->frame_buf_size = frame_buf_size_required;
 	}
 	memset(frame_processor->frame_buf, 0, frame_buf_size_required + CHIAKI_VIDEO_BUFFER_PADDING_SIZE);
+	frame_processor->frame_valid = true;
+	frame_processor->flushed = false;
 
 	return CHIAKI_ERR_SUCCESS;
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_put_unit(ChiakiFrameProcessor *frame_processor, ChiakiTakionAVPacket *packet)
 {
+	if(!frame_processor->frame_valid || frame_processor->stats_reported ||
+		packet->units_in_frame_total != frame_processor->units_source_expected + frame_processor->units_fec_expected ||
+		packet->units_in_frame_fec != frame_processor->units_fec_expected)
+		return CHIAKI_ERR_INVALID_DATA;
 	if(packet->unit_index >= packet->units_in_frame_total)
 	{
 		CHIAKI_LOGE(frame_processor->log, "Packet's unit index is outside frame unit count");
@@ -174,15 +186,22 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_put_unit(ChiakiFrameProcess
 	}
 
 	ChiakiFrameUnit *unit = frame_processor->unit_slots + packet->unit_index;
-	if(unit->data_size)
+	if(unit->received)
 	{
 		CHIAKI_LOGW(frame_processor->log, "Received duplicate unit");
 		return CHIAKI_ERR_INVALID_DATA;
 	}
 
-	unit->data_size = packet->data_size;
+	unit->received = true;
+	if(unit->recovered)
+	{
+		unit->recovered = false;
+		if(frame_processor->units_source_recovered > 0)
+			frame_processor->units_source_recovered--;
+	}
 	if(!frame_processor->flushed)
 	{
+		unit->data_size = packet->data_size;
 		memcpy(frame_processor->frame_buf + packet->unit_index * frame_processor->buf_stride_per_unit,
 				packet->data,
 				packet->data_size);
@@ -198,9 +217,24 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_put_unit(ChiakiFrameProcess
 
 CHIAKI_EXPORT void chiaki_frame_processor_report_packet_stats(ChiakiFrameProcessor *frame_processor, ChiakiPacketStats *packet_stats)
 {
-	uint64_t received = frame_processor->units_source_received + frame_processor->units_fec_received;
-	uint64_t expected = frame_processor->units_source_expected + frame_processor->units_fec_expected;
-	chiaki_packet_stats_push_generation(packet_stats, received, expected - received);
+	/* Finalize once, after the last flush attempt and any late arrivals. */
+	if(!frame_processor->frame_valid || frame_processor->stats_reported)
+		return;
+	frame_processor->stats_reported = true;
+	uint64_t source_lost = frame_processor->units_source_expected - frame_processor->units_source_received;
+	uint64_t parity_lost = frame_processor->units_fec_expected - frame_processor->units_fec_received;
+	uint64_t recovered = frame_processor->units_source_recovered;
+	if(recovered > source_lost)
+		recovered = source_lost;
+	chiaki_packet_stats_push_video_generation(packet_stats,
+		frame_processor->units_source_received, source_lost,
+		frame_processor->units_fec_received, parity_lost, recovered);
+	if(source_lost || parity_lost)
+		CHIAKI_LOGD(frame_processor->log,
+			"BUILD_B3_FRAME_STATS: source_received=%u source_lost=%llu parity_received=%u parity_lost=%llu recovered=%llu unrecoverable=%llu",
+			frame_processor->units_source_received, (unsigned long long)source_lost,
+			frame_processor->units_fec_received, (unsigned long long)parity_lost,
+			(unsigned long long)recovered, (unsigned long long)(source_lost - recovered));
 }
 
 static ChiakiErrorCode chiaki_frame_processor_fec(ChiakiFrameProcessor *frame_processor)
@@ -255,14 +289,20 @@ static ChiakiErrorCode chiaki_frame_processor_fec(ChiakiFrameProcessor *frame_pr
 			ChiakiFrameUnit *slot = frame_processor->unit_slots + i;
 			uint8_t *buf_ptr = frame_processor->frame_buf + frame_processor->buf_stride_per_unit * i;
 			uint16_t padding = ntohs(*((chiaki_unaligned_uint16_t *)buf_ptr));
-			if(padding >= frame_processor->buf_size_per_unit)
+			if(padding > frame_processor->buf_size_per_unit || frame_processor->buf_size_per_unit - padding < 2)
 			{
 				CHIAKI_LOGE(frame_processor->log, "Padding in unit (%#x) is larger or equals to the whole unit size (%#llx)",
 							(unsigned int)padding, frame_processor->buf_size_per_unit);
-				chiaki_log_hexdump(frame_processor->log, CHIAKI_LOG_DEBUG, buf_ptr, 0x50);
+				chiaki_log_hexdump(frame_processor->log, CHIAKI_LOG_DEBUG, buf_ptr, frame_processor->buf_size_per_unit < 0x50 ? frame_processor->buf_size_per_unit : 0x50);
+				err = CHIAKI_ERR_FEC_FAILED;
 				continue;
 			}
 			slot->data_size = frame_processor->buf_size_per_unit - padding;
+			if(!slot->received)
+			{
+				slot->recovered = true;
+				frame_processor->units_source_recovered++;
+			}
 		}
 	}
 
@@ -272,7 +312,7 @@ static ChiakiErrorCode chiaki_frame_processor_fec(ChiakiFrameProcessor *frame_pr
 
 CHIAKI_EXPORT ChiakiFrameProcessorFlushResult chiaki_frame_processor_flush(ChiakiFrameProcessor *frame_processor, uint8_t **frame, size_t *frame_size)
 {
-	if(frame_processor->units_source_expected == 0 || frame_processor->flushed)
+	if(!frame_processor->frame_valid || frame_processor->units_source_expected == 0 || frame_processor->flushed)
 		return CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FAILED;
 
 	//CHIAKI_LOGD(NULL, "source: %u, fec: %u",
@@ -282,7 +322,8 @@ CHIAKI_EXPORT ChiakiFrameProcessorFlushResult chiaki_frame_processor_flush(Chiak
 	ChiakiFrameProcessorFlushResult result = CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_SUCCESS;
 	if(frame_processor->units_source_received < frame_processor->units_source_expected)
 	{
-		ChiakiErrorCode err = chiaki_frame_processor_fec(frame_processor);
+		ChiakiErrorCode err = frame_processor->units_fec_expected && chiaki_frame_processor_flush_possible(frame_processor)
+			? chiaki_frame_processor_fec(frame_processor) : CHIAKI_ERR_FEC_FAILED;
 		if(err == CHIAKI_ERR_SUCCESS)
 			result = CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_SUCCESS;
 		else
@@ -296,12 +337,13 @@ CHIAKI_EXPORT ChiakiFrameProcessorFlushResult chiaki_frame_processor_flush(Chiak
 		if(!unit->data_size)
 		{
 			CHIAKI_LOGW(frame_processor->log, "Missing unit %#llx", (unsigned long long)i);
+			result = CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED;
 			continue;
 		}
 		if(unit->data_size < 2)
 		{
 			CHIAKI_LOGE(frame_processor->log, "Saved unit has size < 2");
-			chiaki_log_hexdump(frame_processor->log, CHIAKI_LOG_VERBOSE, frame_processor->frame_buf + i*frame_processor->buf_size_per_unit, 0x50);
+			result = CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED;
 			continue;
 		}
 		size_t part_size = unit->data_size - 2;
@@ -310,7 +352,11 @@ CHIAKI_EXPORT ChiakiFrameProcessorFlushResult chiaki_frame_processor_flush(Chiak
 		cur += part_size;
 	}
 
-	chiaki_stream_stats_frame(&frame_processor->stream_stats, (uint64_t)cur);
+	frame_processor->flushed = true;
+	if(result == CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED)
+		frame_processor->units_source_recovered = 0; // conservative: no credit for a failed frame
+	else
+		chiaki_stream_stats_frame(&frame_processor->stream_stats, (uint64_t)cur);
 
 	*frame = frame_processor->frame_buf;
 	*frame_size = cur;

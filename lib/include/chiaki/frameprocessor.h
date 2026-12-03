@@ -40,7 +40,10 @@ typedef struct chiaki_frame_processor_t
 	unsigned int units_fec_received;
 	ChiakiFrameUnit *unit_slots;
 	size_t unit_slots_size;
-	bool flushed; // whether we have already flushed the current frame, i.e. are only interested in stats, not data.
+	bool flushed; // once assembled, accept late units for statistics only
+	bool frame_valid;
+	bool stats_reported;
+	unsigned int units_source_recovered;
 	ChiakiStreamStats stream_stats;
 } ChiakiFrameProcessor;
 
@@ -66,7 +69,8 @@ CHIAKI_EXPORT ChiakiFrameProcessorFlushResult chiaki_frame_processor_flush(Chiak
 
 static inline bool chiaki_frame_processor_flush_possible(ChiakiFrameProcessor *frame_processor)
 {
-	return frame_processor->units_source_received + frame_processor->units_fec_received
+	return frame_processor->frame_valid && !frame_processor->flushed &&
+		frame_processor->units_source_received + frame_processor->units_fec_received
 		>= frame_processor->units_source_expected;
 }
 

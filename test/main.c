@@ -12,6 +12,7 @@ extern MunitTest tests_rpcrypt[];
 extern MunitTest tests_gkcrypt[];
 extern MunitTest tests_takion[];
 extern MunitTest tests_fec[];
+extern MunitTest tests_packetstats[];
 extern MunitTest tests_regist[];
 #ifndef CHIAKI_LIB_ENABLE_MBEDTLS
 extern MunitTest tests_aia[];
@@ -77,6 +78,9 @@ static MunitSuite suites[] = {
 		NULL,
 		1,
 		MUNIT_SUITE_OPTION_NONE
+	},
+	{
+		"/packetstats", tests_packetstats, NULL, 1, MUNIT_SUITE_OPTION_NONE
 	},
 	{
 		"/fec",

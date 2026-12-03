@@ -3,47 +3,9 @@
 #include <chiaki/congestioncontrol.h>
 #include <stdint.h>
 #include <math.h>
+#include <stdlib.h>
 #include <chiaki/time.h>
 #define CONGESTION_CONTROL_INTERVAL_MS 200
-
-// static void *congestion_control_thread_func(void *user)
-// {
-// 	ChiakiCongestionControl *control = user;
-// 	chiaki_thread_set_affinity(CHIAKI_THREAD_NAME_CONGESTION);
-
-// 	ChiakiErrorCode err = chiaki_bool_pred_cond_lock(&control->stop_cond);
-// 	if(err != CHIAKI_ERR_SUCCESS)
-// 		return NULL;
-
-// 	while(true)
-// 	{
-// 		err = chiaki_bool_pred_cond_timedwait(&control->stop_cond, CONGESTION_CONTROL_INTERVAL_MS);
-// 		if(err != CHIAKI_ERR_TIMEOUT)
-// 			break;
-
-// 		uint64_t received;
-// 		uint64_t lost;
-// 		chiaki_packet_stats_get(control->stats, true, &received, &lost);
-// 		ChiakiTakionCongestionPacket packet = { 0 };
-// 		uint64_t total = received + lost;
-// 		control->packet_loss = total > 0 ? (double)lost / total : 0;
-// 		if(control->packet_loss > control->packet_loss_max)
-// 		{
-// 			CHIAKI_LOGD(control->takion->log, "Clamping reported packet loss: measured=%.1f%% reported_max=%.1f%%",
-// 				control->packet_loss * 100.0, control->packet_loss_max * 100.0);
-// 			lost = total * control->packet_loss_max;
-// 			received = total - lost;
-// 		}
-// 		packet.received = (uint16_t)received;
-// 		packet.lost = (uint16_t)lost;
-// 		CHIAKI_LOGV(control->takion->log, "Sending Congestion Control Packet, received: %u, lost: %u",
-// 			(unsigned int)packet.received, (unsigned int)packet.lost);
-// 		chiaki_takion_send_congestion(control->takion, &packet);
-// 	}
-
-// 	chiaki_bool_pred_cond_unlock(&control->stop_cond);
-// 	return NULL;
-// }
 
 
 static void *congestion_control_thread_func(void *user)
@@ -67,6 +29,23 @@ static void *congestion_control_thread_func(void *user)
 	
 	uint64_t window_received = 0;
 	uint64_t window_lost = 0;
+	uint64_t window_recovered = 0;
+	uint64_t window_source_lost = 0;
+	uint64_t window_parity_lost = 0;
+	double window_effective_lost = 0.0;
+	uint64_t window_wire_lost = 0;
+	unsigned int recovered_weight = 25;
+	const char *weight_env = getenv("CHIAKI_B3_RECOVERED_WEIGHT");
+	if(weight_env && *weight_env)
+	{
+		char *end = NULL;
+		long value = strtol(weight_env, &end, 10);
+		if(end != weight_env && *end == '\0' && value >= 0 && value <= 100)
+			recovered_weight = (unsigned int)value;
+		else
+			CHIAKI_LOGW(control->takion->log, "BUILD_B3: invalid recovered weight; using 25");
+	}
+	CHIAKI_LOGI(control->takion->log, "BUILD_B3_CONFIG: recovered_weight=%u parity_weight=100 interval_ms=200", recovered_weight);
 	
 	uint64_t max_interval_us = 0;
     
@@ -101,11 +80,15 @@ static void *congestion_control_thread_func(void *user)
         uint64_t raw_received = 0;
         uint64_t raw_lost = 0;
 
-        chiaki_packet_stats_get(
-            control->stats,
-            true,
-            &raw_received,
-            &raw_lost);
+        ChiakiPacketStatsSnapshot snapshot;
+        chiaki_packet_stats_get_snapshot(control->stats, true, &snapshot);
+        raw_received = snapshot.received;
+        raw_lost = snapshot.lost;
+        double effective_lost = chiaki_packet_stats_weighted_loss(&snapshot, recovered_weight);
+        window_recovered += snapshot.video_source_recovered;
+        window_source_lost += snapshot.video_source_lost;
+        window_parity_lost += snapshot.video_parity_lost;
+        window_effective_lost += effective_lost;
 
 		window_received += raw_received;
 		window_lost += raw_lost;
@@ -138,7 +121,7 @@ static void *congestion_control_thread_func(void *user)
         else if(max_loss > 1.0)
             max_loss = 1.0;
 
-        double reported_loss = measured_loss;
+        double reported_loss = total > 0.0 ? effective_lost / total : 0.0;
 
         if(reported_loss > max_loss)
         {
@@ -176,7 +159,7 @@ static void *congestion_control_thread_func(void *user)
          * when neither limiting nor scaling is needed.
          */
         if(total <= (double)UINT16_MAX &&
-           measured_loss <= max_loss)
+           measured_loss <= max_loss && effective_lost == (double)raw_lost)
         {
             report_received = (uint32_t)raw_received;
             report_lost = (uint32_t)raw_lost;
@@ -186,6 +169,8 @@ static void *congestion_control_thread_func(void *user)
 
         packet.received = (uint16_t)report_received;
         packet.lost = (uint16_t)report_lost;
+
+        window_wire_lost += report_lost;
 
         double transmitted_loss =
             report_total > 0
@@ -211,6 +196,11 @@ static void *congestion_control_thread_func(void *user)
 
         if(raw_lost > 0)
         {
+            CHIAKI_LOGI(control->takion->log,
+                "BUILD_B3_FEC_FEEDBACK: raw_lost=%llu source_lost=%llu parity_lost=%llu recovered=%llu effective_lost=%.2f wire_lost=%u",
+                (unsigned long long)raw_lost, (unsigned long long)snapshot.video_source_lost,
+                (unsigned long long)snapshot.video_parity_lost, (unsigned long long)snapshot.video_source_recovered,
+                effective_lost, (unsigned int)packet.lost);
             CHIAKI_LOGD(
                 control->takion->log,
                 "Congestion feedback: "
@@ -279,6 +269,16 @@ static void *congestion_control_thread_func(void *user)
 		        max_interval_us / 1000.0,
 		        (unsigned long long)send_failures);
 		
+		    CHIAKI_LOGI(control->takion->log,
+		        "BUILD_B3_FEC_SUMMARY: reports=%llu raw_lost=%llu source_lost=%llu parity_lost=%llu recovered=%llu effective_lost=%.2f wire_lost=%llu",
+		        (unsigned long long)report_count, (unsigned long long)window_lost,
+		        (unsigned long long)window_source_lost, (unsigned long long)window_parity_lost,
+		        (unsigned long long)window_recovered, window_effective_lost, (unsigned long long)window_wire_lost);
+		    window_recovered = 0;
+		    window_source_lost = 0;
+		    window_parity_lost = 0;
+		    window_effective_lost = 0.0;
+		    window_wire_lost = 0;
 		    window_received = 0;
 		    window_lost = 0;
 		    max_interval_us = 0;

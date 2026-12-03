@@ -19,6 +19,7 @@ set(CHIAKI_UNIT_SOURCES
 				feedback.c
 				reorderqueue.c
 				fec.c
+				packetstats.c
 				test_log.c
 				test_log.h
 				bitstream.c
