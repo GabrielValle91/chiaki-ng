@@ -722,7 +722,14 @@ static void stream_connection_takion_data_idle(ChiakiStreamConnection *stream_co
 				8.0 * (double)stats->bytes / elapsed_us, 1000000.0 * (double)stats->frames / elapsed_us,
 				elapsed_us / 1000.0, (unsigned long long)stats->frames, (unsigned long long)stats->bytes);
 		}
-		stream_connection->quality_last_us = now_us;
+		CHIAKI_LOGI(stream_connection->log,
+            "BUILD_B4_QUALITY: monotonic_us=%llu quality_interval_ms=%.3f target_mbps=%.3f remote_rtt_raw=%.4f remote_loss=%lld upstream_loss=%.4f upstream_bitrate=%d",
+            (unsigned long long)now_us,
+            stream_connection->quality_last_us && now_us > stream_connection->quality_last_us
+                ? (now_us - stream_connection->quality_last_us) / 1000.0 : 0.0,
+            q.target_bitrate / 1000000.0, q.rtt, (long long)q.loss,
+            q.upstream_loss, q.upstream_bitrate);
+        stream_connection->quality_last_us = now_us;
 		if(!stream_connection->quality_target_valid || stream_connection->quality_last_target != (uint32_t)q.target_bitrate)
 		{
 			double previous = stream_connection->quality_last_target / 1000000.0;
