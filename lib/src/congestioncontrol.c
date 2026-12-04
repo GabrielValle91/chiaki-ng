@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <math.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
 #include <chiaki/time.h>
 #define CONGESTION_CONTROL_INTERVAL_MS 200
 
@@ -61,6 +63,25 @@ static void *congestion_control_thread_func(void *user)
 	}
 	unsigned int interval_ms = b4_feedback_interval(control->takion->log);
 	unsigned int summary_reports = 5000 / interval_ms;
+    /* File mode polls a local sentinel at most once per second.
+     * Missing or unreadable sentinel means normal feedback. */
+    const char *loss_mode = getenv("CHIAKI_B5_LOSS_MODE");
+    const char *loss_file = getenv("CHIAKI_B5_LOSS_FILE");
+    int zero_loss = 0;
+    int file_mode = 0;
+    if(loss_mode && strcmp(loss_mode, "zero") == 0)
+        zero_loss = 1;
+    else if(loss_mode && strcmp(loss_mode, "file") == 0 && loss_file && *loss_file)
+        file_mode = 1;
+    else if(loss_mode && *loss_mode && strcmp(loss_mode, "normal") != 0)
+        CHIAKI_LOGW(control->takion->log, "BUILD_B5: invalid mode or missing file path; using normal");
+    uint64_t next_loss_poll_us = 0;
+    uint64_t window_original_wire_lost = 0;
+    uint64_t window_suppressed_reports = 0;
+    uint64_t window_zero_reports = 0;
+    CHIAKI_LOGI(control->takion->log,
+        "BUILD_B5_CONFIG: loss_mode=%s interval_ms=%u initial_zero=%d received_policy=unchanged",
+        file_mode ? "file" : zero_loss ? "zero" : "normal", interval_ms, zero_loss);
 	uint64_t window_send_us = 0;
 	uint64_t window_max_send_us = 0;
 	uint64_t window_min_interval_us = UINT64_MAX;
@@ -196,14 +217,49 @@ static void *congestion_control_thread_func(void *user)
         packet.received = (uint16_t)report_received;
         packet.lost = (uint16_t)report_lost;
 
-        window_wire_lost += report_lost;
+        if(file_mode && now_us >= next_loss_poll_us)
+        {
+            next_loss_poll_us = now_us + 1000000;
+            FILE *sentinel = fopen(loss_file, "rb");
+            int requested_zero = sentinel != NULL;
+            if(sentinel)
+                fclose(sentinel);
+            if(requested_zero != zero_loss)
+            {
+                zero_loss = requested_zero;
+                CHIAKI_LOGI(control->takion->log,
+                    "BUILD_B5_MODE_CHANGE: monotonic_us=%llu loss_mode=%s",
+                    (unsigned long long)chiaki_time_now_monotonic_us(),
+                    zero_loss ? "zero" : "normal");
+            }
+        }
+
+        /* Preserve B4's computed counters and real measured loss. Only the
+         * outgoing lost field changes; do not invent received packets. */
+        window_original_wire_lost += report_lost;
+        if(zero_loss)
+        {
+            window_zero_reports++;
+            if(report_lost > 0)
+            {
+                window_suppressed_reports++;
+                CHIAKI_LOGI(control->takion->log,
+                    "BUILD_B5_LOSS_OVERRIDE: monotonic_us=%llu original_wire_lost=%u transmitted_lost=0 received=%u",
+                    (unsigned long long)chiaki_time_now_monotonic_us(),
+                    (unsigned int)packet.lost, (unsigned int)packet.received);
+            }
+            packet.lost = 0;
+        }
+
+        window_wire_lost += packet.lost;
         window_wire_received += report_received;
         if(report_total == 0)
             window_empty++;
 
+        uint32_t transmitted_total = (uint32_t)packet.received + (uint32_t)packet.lost;
         double transmitted_loss =
-            report_total > 0
-                ? (double)report_lost / report_total
+            transmitted_total > 0
+                ? (double)packet.lost / transmitted_total
                 : 0.0;
 
         /*
@@ -315,6 +371,16 @@ static void *congestion_control_thread_func(void *user)
                 (double)window_send_us / summary_reports, (unsigned long long)window_max_send_us,
                 (unsigned long long)window_empty, (unsigned long long)window_wire_received,
                 (unsigned long long)window_wire_lost, window_effective_lost - (double)window_wire_lost);
+            CHIAKI_LOGI(control->takion->log,
+                "BUILD_B5_LOSS_SUMMARY: reports=%u monotonic_us=%llu original_wire_lost=%llu transmitted_lost=%llu suppressed_reports=%llu zero_reports=%llu",
+                summary_reports, (unsigned long long)chiaki_time_now_monotonic_us(),
+                (unsigned long long)window_original_wire_lost,
+                (unsigned long long)window_wire_lost,
+                (unsigned long long)window_suppressed_reports,
+                (unsigned long long)window_zero_reports);
+            window_original_wire_lost = 0;
+            window_suppressed_reports = 0;
+            window_zero_reports = 0;
             window_send_us = 0;
             window_max_send_us = 0;
             window_min_interval_us = UINT64_MAX;
